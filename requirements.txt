@@ -1,0 +1,9 @@
+flask
+flask-cors
+insightface
+opencv-python-headless
+numpy
+Pillow
+onnxruntime
+requests
+python-dotenv
