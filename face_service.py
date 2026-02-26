@@ -7,30 +7,35 @@ import base64
 import requests
 from io import BytesIO
 from PIL import Image
+import time
 
 class FaceService:
     def __init__(self):
         print("Loading InsightFace model...")
-        
-        # D drive pe save karo
         os.environ['INSIGHTFACE_HOME'] = 'D:/insightface_models'
         
         self.insight_app = FaceAnalysis(
             name='buffalo_sc',
             providers=['CPUExecutionProvider']
         )
-        self.insight_app.prepare(ctx_id=0, det_size=(640, 640))
+        self.insight_app.prepare(ctx_id=0, det_size=(320, 320))  # Smaller = faster
         print("Model loaded!")
         
-        # Local embeddings (backup)
         self.known_faces = {}
         self.embeddings_file = "known_faces/embeddings.pkl"
         os.makedirs("known_faces", exist_ok=True)
         self.load_embeddings()
         
-        # Supabase config
         self.supabase_url = os.getenv('SUPABASE_URL', '')
         self.supabase_key = os.getenv('SUPABASE_ANON_KEY', '')
+        
+        # Cache — har 5 min mein reload
+        self.last_cloud_sync = 0
+        self.cloud_sync_interval = 300  # 5 minutes
+        
+        # Startup pe cloud load karo
+        if self.supabase_url:
+            self.load_cloud_embeddings()
     
     def load_embeddings(self):
         if os.path.exists(self.embeddings_file):
@@ -59,8 +64,38 @@ class FaceService:
             f.bbox[2]-f.bbox[0]) * (f.bbox[3]-f.bbox[1]))
         return largest.embedding
     
+    def should_reload_cloud(self):
+        """Sirf 5 min baad reload karo"""
+        now = time.time()
+        if now - self.last_cloud_sync > self.cloud_sync_interval:
+            self.last_cloud_sync = now
+            return True
+        return False
+    
+    def load_cloud_embeddings(self):
+        """Supabase se embeddings load karo — cached"""
+        try:
+            headers = {
+                'apikey': self.supabase_key,
+                'Authorization': f'Bearer {self.supabase_key}'
+            }
+            resp = requests.get(
+                f'{self.supabase_url}/rest/v1/face_embeddings?select=*',
+                headers=headers,
+                timeout=5
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                for item in data:
+                    uid = str(item['user_id'])
+                    if item.get('embedding'):
+                        self.known_faces[uid] = np.array(item['embedding'])
+                self.last_cloud_sync = time.time()
+                print(f"Cloud embeddings loaded: {len(data)}")
+        except Exception as e:
+            print(f"Cloud load error: {e}")
+    
     def register_face(self, user_id, base64_image):
-        """Local + Cloud register"""
         try:
             img = self.decode_image(base64_image)
             embedding = self.get_embedding(img)
@@ -72,7 +107,7 @@ class FaceService:
             self.known_faces[str(user_id)] = embedding
             self.save_embeddings()
             
-            # Cloud save (embedding as list)
+            # Cloud save
             if self.supabase_url:
                 self.save_embedding_to_cloud(user_id, embedding.tolist())
             
@@ -81,7 +116,6 @@ class FaceService:
             return {"success": False, "message": str(e)}
     
     def save_embedding_to_cloud(self, user_id, embedding_list):
-        """Supabase mein embedding save karo"""
         try:
             headers = {
                 'apikey': self.supabase_key,
@@ -91,44 +125,36 @@ class FaceService:
             }
             data = {
                 'user_id': str(user_id),
-                'embedding': embedding_list,
-                'updated_at': 'NOW()'
+                'embedding': embedding_list
             }
             resp = requests.post(
                 f'{self.supabase_url}/rest/v1/face_embeddings',
                 json=data,
-                headers=headers
+                headers=headers,
+                timeout=5
             )
             print(f"Cloud embedding saved: {resp.status_code}")
         except Exception as e:
             print(f"Cloud save error: {e}")
     
-    def load_cloud_embeddings(self):
-        """Supabase se sab embeddings load karo"""
+    def delete_cloud_embedding(self, user_id):
         try:
             headers = {
                 'apikey': self.supabase_key,
                 'Authorization': f'Bearer {self.supabase_key}'
             }
-            resp = requests.get(
-                f'{self.supabase_url}/rest/v1/face_embeddings?select=*',
-                headers=headers
+            requests.delete(
+                f'{self.supabase_url}/rest/v1/face_embeddings?user_id=eq.{user_id}',
+                headers=headers,
+                timeout=5
             )
-            if resp.status_code == 200:
-                data = resp.json()
-                for item in data:
-                    uid = str(item['user_id'])
-                    embedding = np.array(item['embedding'])
-                    self.known_faces[uid] = embedding
-                print(f"Loaded {len(data)} cloud embeddings")
         except Exception as e:
-            print(f"Cloud load error: {e}")
+            print(f"Cloud delete error: {e}")
     
     def recognize_face(self, base64_image, threshold=0.5):
-        """Face recognize karo"""
         try:
-            # Cloud se latest embeddings load karo
-            if self.supabase_url:
+            # Sirf 5 min baad cloud reload
+            if self.supabase_url and self.should_reload_cloud():
                 self.load_cloud_embeddings()
             
             img = self.decode_image(base64_image)
